@@ -1,0 +1,147 @@
+name: Godot CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+env:
+  GODOT_VERSION: 4.8-stable
+  GODOT_TEMPLATES_DIR: 4.8.stable
+  GODOT_BIN: Godot_v4.8-stable_linux.x86_64
+
+jobs:
+  build:
+    name: Import, test and export (Web)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Cache Godot binary and export templates
+        id: cache-godot
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.local/bin/Godot_v4.8-stable_linux.x86_64
+            ~/.local/share/godot/export_templates/4.8.stable
+          key: godot-${{ env.GODOT_VERSION }}-linux-templates-v1
+
+      - name: Download Godot ${{ env.GODOT_VERSION }} and export templates
+        if: steps.cache-godot.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          base="https://github.com/godotengine/godot-builds/releases/download/${GODOT_VERSION}"
+          mkdir -p "$HOME/.local/bin" "$HOME/.local/share/godot/export_templates/${GODOT_TEMPLATES_DIR}"
+          curl -fsSL "${base}/${GODOT_BIN}.zip" -o /tmp/godot.zip
+          unzip -q /tmp/godot.zip -d "$HOME/.local/bin"
+          chmod +x "$HOME/.local/bin/${GODOT_BIN}"
+          curl -fsSL "${base}/Godot_v${GODOT_VERSION}_export_templates.tpz" -o /tmp/templates.tpz
+          unzip -q /tmp/templates.tpz -d /tmp/godot-templates
+          cp /tmp/godot-templates/templates/* "$HOME/.local/share/godot/export_templates/${GODOT_TEMPLATES_DIR}/"
+          rm -rf /tmp/godot.zip /tmp/templates.tpz /tmp/godot-templates
+
+      - name: Install Godot on PATH
+        run: |
+          set -euo pipefail
+          ln -sf "$HOME/.local/bin/${GODOT_BIN}" "$HOME/.local/bin/godot"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/godot" --version
+
+      - name: Import project assets
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/import.log"
+          godot --headless --path . --import 2>&1 | tee "$log"
+          # Godot exits 0 even when assets fail to import, so the log is the source of truth.
+          if grep -qE "^(ERROR|SCRIPT ERROR):|^Parse Error|Failed to load" "$log"; then
+            echo "::error::Godot reported errors while importing the project"
+            exit 1
+          fi
+
+      - name: Run tests
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/tests.log"
+          if [ -f addons/gut/gut_cmdln.gd ]; then
+            godot --headless --path . -s addons/gut/gut_cmdln.gd -gdir=res://test -ginclude_subdirs -gexit 2>&1 | tee "$log"
+          elif [ -f tests/run_tests.gd ]; then
+            godot --headless --path . --script tests/run_tests.gd 2>&1 | tee "$log"
+          else
+            echo "No test suite found; running built-in headless smoke test"
+            cat > ci-smoke.gd <<'EOF'
+          extends SceneTree
+
+          func _init() -> void:
+          	_run()
+
+          func _run() -> void:
+          	var main_scene: String = str(ProjectSettings.get_setting("application/run/main_scene", ""))
+          	if main_scene.is_empty():
+          		printerr("smoke: application/run/main_scene is not set")
+          		quit(1)
+          		return
+          	var packed := load(main_scene) as PackedScene
+          	if packed == null:
+          		printerr("smoke: could not load main scene %s" % main_scene)
+          		quit(1)
+          		return
+          	var node := packed.instantiate()
+          	if node == null:
+          		printerr("smoke: could not instantiate main scene %s" % main_scene)
+          		quit(1)
+          		return
+          	root.add_child(node)
+          	await process_frame
+          	await process_frame
+          	print("smoke: OK (%s)" % main_scene)
+          	quit(0)
+          EOF
+            godot --headless --path . --script ci-smoke.gd 2>&1 | tee "$log"
+            rm -f ci-smoke.gd
+          fi
+          if grep -qE "SCRIPT ERROR|Parse Error" "$log"; then
+            echo "::error::GDScript errors reported during tests"
+            exit 1
+          fi
+
+      - name: Export Web build
+        run: |
+          set -euo pipefail
+          mkdir -p build/web
+          godot --headless --path . --export-release "Web" build/web/index.html 2>&1 | tee "$RUNNER_TEMP/export.log"
+          for file in index.html index.js index.pck index.wasm; do
+            if [ ! -s "build/web/${file}" ]; then
+              echo "::error::Missing export artifact build/web/${file}"
+              exit 1
+            fi
+          done
+          ls -lh build/web
+
+      - name: Upload Web build
+        uses: actions/upload-artifact@v7
+        with:
+          name: web-build
+          path: build/web/
+          if-no-files-found: error
+          retention-days: 14
+
+  lint:
+    name: GDScript lint (gdlint)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install gdtoolkit
+        run: pip install "gdtoolkit==4.*"
+
+      - name: Run gdlint
+        run: gdlint scripts tests
