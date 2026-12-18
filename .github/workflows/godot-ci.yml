@@ -144,4 +144,14 @@ jobs:
         run: pip install "gdtoolkit==4.*"
 
       - name: Run gdlint
-        run: gdlint scripts tests
+        run: |
+          set -euo pipefail
+          dirs=()
+          for dir in scripts tests; do
+            [ -d "$dir" ] && dirs+=("$dir")
+          done
+          if [ ${#dirs[@]} -eq 0 ]; then
+            mapfile -t dirs < <(find . -name '*.gd' -not -path './.godot/*' -not -path './addons/*' -not -path './build/*' -exec dirname {} \; | sort -u)
+          fi
+          echo "Linting: ${dirs[*]}"
+          gdlint "${dirs[@]}"
